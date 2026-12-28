@@ -1,0 +1,63 @@
+# 1. Executive Context
+**System Goal:** Design and operate a multi-tenant, real-time fraud detection pipeline capable of processing payment events at scale with low-latency fraud inference.
+
+### Key Constraints
+- Must sustain a baseline throughput of 5,000 payment events/sec
+- p99 inference latency must remain under 40ms
+- Must be deployed on AWS infrastructure
+- Must enforce strict multi-tenant data isolation (no cross-tenant data leakage)
+- Must handle bursty traffic spikes up to 5x normal load (i.e., up to 25,000 events/sec) without SLA degradation
+- Monthly infrastructure cost must remain predictable (bounded/forecastable, avoiding uncontrolled scaling costs)
+
+### Core Assumptions
+- Payment events arrive via a streaming ingestion layer (e.g., Kafka/Kinesis) rather than batch files
+- Fraud inference model is pre-trained and deployed for real-time scoring, not trained online
+- Tenant isolation can be achieved at the data/storage and compute level (e.g., via logical partitioning, separate namespaces, or dedicated resources per tenant) without requiring fully separate infrastructure stacks per tenant
+- 5x burst traffic is transient/short-duration rather than a sustained new baseline
+- Latency measurement (p99 under 40ms) refers to the model inference step itself, excluding network transit time from the payment source
+- Cost predictability implies a mix of reserved/provisioned capacity plus bounded autoscaling, rather than fully on-demand unbounded scaling
+- AWS-managed services (e.g., Kinesis, SageMaker, Lambda, DynamoDB, ECS/EKS) are acceptable and preferred over self-managed infrastructure where feasible
+- The system must support multiple tenants concurrently with potentially different fraud model configurations or thresholds
+- Data compliance requirements (e.g., PCI-DSS) are implicitly required given the payment domain, even though not explicitly stated
+- High availability and fault tolerance are implicitly required for a fraud detection system handling financial transactions
+
+## 2. Risk Register
+| ID | Category | Severity | Likelihood | Risk Description | Mitigation Strategy |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| R-01 | Technical | **High** | High | Under 5x burst traffic (up to 25,000 events/sec), inference endpoints (e.g., SageMaker) or stream processing workers may saturate, causing p99 latency to exceed the 40ms SLA due to queueing delays, cold-start of new instances, or insufficient pre-warmed capacity. | Implement predictive/bounded autoscaling with pre-warmed instance pools sized for a known burst ceiling, use provisioned concurrency for serverless inference, load-test burst scenarios regularly, and apply backpressure/queue-based shedding with graceful degradation (e.g., fallback to lightweight rule-based scoring) rather than SLA violation. |
+| R-02 | Security & Compliance | **Critical** | Medium | Logical (soft) multi-tenant isolation at the data/storage and compute layer (shared namespaces, partition keys) risks cross-tenant data leakage via misconfigured IAM policies, noisy-neighbor compute contention, or application-layer bugs in tenant-scoping logic, which is especially critical given implicit PCI-DSS requirements. | Enforce tenant isolation via dedicated encryption keys per tenant (KMS), row-level security/partition-key enforcement validated by automated tests, strict IAM policy-as-code with least privilege, network segmentation (VPC/security groups per tenant tier), and routine third-party penetration testing plus PCI-DSS compliance audits. |
+| R-03 | Operational | **High** | Medium | A single shared real-time pipeline serving multiple tenants creates a blast-radius risk where a failure, bad deployment, or resource exhaustion from one tenant's workload (noisy neighbor) degrades availability or latency for all other tenants, violating HA requirements for a financial system. | Apply per-tenant rate limiting and quotas, resource isolation via separate ECS/EKS task groups or SageMaker multi-model endpoints with tenant-aware routing, circuit breakers, canary/blue-green deployments, and chaos engineering drills to validate fault containment. |
+| R-04 | Cost | **Medium** | Medium | Bounded autoscaling tuned to absorb 5x transient bursts may still lead to unpredictable monthly costs if burst frequency/duration is underestimated, or conversely, overly conservative caps may throttle legitimate traffic during bursts, creating a tension between cost predictability and SLA compliance. | Use a hybrid reserved + bounded on-demand/spot capacity model with hard autoscaling ceilings, implement cost anomaly detection (AWS Budgets/Cost Anomaly Detection), continuously calibrate burst capacity using historical traffic patterns, and run monthly cost-vs-SLA tradeoff reviews. |
+| R-05 | Technical | **High** | Medium | Streaming ingestion layer (Kinesis/Kafka) shard/partition design may not scale linearly with burst traffic, leading to hot shards for high-volume tenants, increased iterator age, and downstream event processing delays that cascade into inference latency breaches. | Design partition keys to evenly distribute tenant load (avoid single hot-tenant shards), enable Kinesis enhanced fan-out or auto-scaling for Kafka partitions, monitor iterator age/consumer lag with alerting, and isolate high-volume tenants onto dedicated shards/partitions where needed. |
+| R-06 | Operational | **High** | Medium | Per-tenant fraud model configurations/thresholds increase operational complexity for model versioning, deployment, and rollback; an error in tenant-specific config routing could apply the wrong model/threshold to a tenant's transactions, causing false negatives (missed fraud) or false positives (blocked legitimate payments). | Maintain a versioned, auditable tenant-to-model-config registry with automated validation checks before deployment, implement shadow/canary testing per tenant before full rollout, and add real-time monitoring/alerting on per-tenant fraud detection rate drift. |
+
+## 3. Architectural Trade-Offs
+### 3.1 Multi-Tenant Isolation Model (Compute/Data Plane)
+- **Option A:** Pool Model: Shared compute cluster (e.g., shared EKS node groups, shared Kafka cluster with per-tenant partitions/topics) with logical isolation via tenant_id tagging, IAM policies, and row-level security in the feature store.
+- **Option B:** Silo Model: Dedicated infrastructure per tenant (separate VPC, separate Kafka cluster or MSK, separate inference endpoints) with physical isolation.
+- **Recommendation:** Pool Model with strong logical isolation (dedicated encryption keys per tenant via KMS, strict IAM boundary policies, partition-level isolation in Kafka/Kinesis, and per-tenant rate limiting) to keep infra cost predictable and scaling shared, while reserving Silo Model only for high-tier/regulated tenants who pay for dedicated capacity.
+- **Accepted Sacrifice:** We give up true physical isolation guarantees and accept residual risk that a misconfigured IAM policy or noisy-neighbor bug could theoretically cause cross-tenant exposure or latency interference, requiring heavier investment in automated policy testing and runtime isolation audits.
+
+### 3.2 Streaming Ingestion Backbone
+- **Option A:** Amazon Kinesis Data Streams: Fully managed, auto-scaling shard model, tight AWS-native integration with Lambda/KDA, pay-per-shard-hour pricing that is easier to forecast.
+- **Option B:** Self-managed Kafka on MSK or EC2: More flexible partitioning, higher throughput ceiling, broader ecosystem (Kafka Streams/Flink), but requires more operational overhead and capacity planning for burst absorption.
+- **Recommendation:** Amazon Kinesis Data Streams with on-demand mode (auto-scaling) for ingestion, since it directly supports the 5x burst requirement without manual shard resharding, and its cost model (pay-per-request or per-shard) is more predictable than operating a self-managed Kafka cluster for bursty workloads.
+- **Accepted Sacrifice:** By choosing Kinesis we sacrifice some raw throughput flexibility and ecosystem tooling maturity (exactly-once semantics, complex stream joins) that Kafka offers, and we accept AWS-specific lock-in.
+
+### 3.3 Inference Serving Architecture (Latency vs Cost Predictability)
+- **Option A:** Always-on provisioned compute (e.g., SageMaker real-time endpoints or ECS/EKS services with fixed+autoscaling instance pools) sized for peak load, guaranteeing low p99 latency under burst.
+- **Option B:** Serverless inference (e.g., Lambda with container images or SageMaker Serverless Inference) that scales to zero and handles burst elastically, reducing idle cost.
+- **Recommendation:** Provisioned baseline capacity (sized for ~1.5x normal load) combined with fast autoscaling (target tracking on queue depth/CPU) plus a pre-warmed burst buffer, rather than pure serverless, because cold-start latency in serverless options risks violating the strict 40ms p99 SLA during sudden 5x spikes.
+- **Accepted Sacrifice:** Choosing provisioned compute sized for burst means we pay for idle capacity ~80% of the time (since 5x burst capacity sits mostly unused at baseline load), sacrificing cost efficiency for latency predictability.
+
+### 3.4 Feature Store / State Management for Real-Time Scoring
+- **Option A:** In-memory low-latency store (Amazon ElastiCache for Redis) for hot tenant features, enabling sub-millisecond feature lookups critical to the 40ms budget.
+- **Option B:** Centralized durable feature store (e.g., DynamoDB or SageMaker Feature Store) prioritizing durability, consistency, and easier multi-tenant partitioning via partition keys.
+- **Recommendation:** Tiered approach: ElastiCache Redis (cluster mode, per-tenant key prefixing or separate logical DBs) as the hot path for feature retrieval within the latency budget, with DynamoDB as the durable backing store and async write-through replication for recovery and audit.
+- **Accepted Sacrifice:** By prioritizing ElastiCache for speed, we sacrifice some durability and have to engineer a fallback/replication path to a durable store (DynamoDB) for recovery, adding architectural complexity and eventual-consistency risk between the cache and system of record.
+
+### 3.5 Cost Predictability vs Elastic Burst Handling
+- **Option A:** Pure autoscaling across all layers (ingestion, compute, feature store) tied directly to real-time load, maximizing elasticity and minimizing waste but producing variable, harder-to-forecast monthly bills.
+- **Option B:** Capacity reservations / Savings Plans with capped autoscaling ceilings on top, sacrificing some elasticity headroom beyond the cap in exchange for predictable baseline cost and a known maximum spend.
+- **Recommendation:** Use Compute Savings Plans / Reserved Capacity for the baseline 5,000 events/sec tier combined with a bounded autoscaling ceiling set at 25,000 events/sec (5x), giving predictable cost for 95% of operation while still meeting the contractually defined burst requirement, with alerting (not auto-scale-beyond) for anything exceeding that ceiling.
+- **Accepted Sacrifice:** By capping autoscaling with reserved capacity, we sacrifice the ability to handle traffic spikes beyond the pre-provisioned ceiling without deliberate (and possibly manual) intervention, risking SLA breach in an extreme, beyond-5x black-swan event.
